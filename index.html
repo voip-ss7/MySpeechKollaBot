@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gesture Robot Control</title>
+  <style>
+    :root { --green:#2e9d5b; --red:#c0392b; --grey:#666; --bg:#f6f7f9; --card:#fff; }
+    * { box-sizing: border-box; }
+    body { font-family: Helvetica, Arial, sans-serif; background: var(--bg); margin: 0; padding: 16px; color: #222; }
+    h1 { text-align: center; margin: 4px 0 16px; font-size: 26px; }
+    .wrap { max-width: 900px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 720px) { .wrap { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+    .full { grid-column: 1 / -1; }
+    label { display: block; font-size: 13px; color: var(--grey); margin: 8px 0 4px; }
+    input[type=text] { width: 100%; padding: 8px; font-size: 15px; border: 1px solid #ccc; border-radius: 6px; }
+    button { font-size: 16px; padding: 10px 18px; border: none; border-radius: 6px; cursor: pointer; margin: 10px 6px 0 0; }
+    .primary { background: var(--green); color: #fff; }
+    .secondary { background: #e3e6ea; }
+    .danger { background: var(--red); color: #fff; font-weight: bold; }
+    button:disabled { opacity: .5; cursor: default; }
+    #webcam-container { text-align: center; min-height: 100px; }
+    #webcam-container canvas { width: 100%; max-width: 360px; border-radius: 8px; }
+    #command { text-align: center; font-size: 44px; font-weight: bold; margin: 8px 0; }
+    #command.idle { color: var(--grey); }
+    .bar { margin: 6px 0; font-size: 14px; }
+    .bar .track { background: #e8eaed; border-radius: 4px; height: 14px; overflow: hidden; }
+    .bar .fill { background: #9bb8a8; height: 100%; transition: width .1s; }
+    .bar.top .fill { background: var(--green); }
+    .bar.top { font-weight: bold; }
+    .hold { margin-top: 14px; font-size: 14px; }
+    .hold .track { background: #e8eaed; border-radius: 4px; height: 10px; overflow: hidden; }
+    .hold .fill { background: #e0a020; height: 100%; }
+    .resume { background: var(--green) !important; }
+    .status { font-size: 14px; margin-top: 10px; }
+    .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: #b8860b; }
+  </style>
+</head>
+<body>
+  <h1>Gesture Robot Control</h1>
+
+  <div class="wrap">
+    <!-- Settings -->
+    <div class="card full">
+      <label for="espIp">Robot IP address (from the ESP32 Serial Monitor)</label>
+      <input type="text" id="espIp" placeholder="e.g. 192.168.1.50">
+      <label for="modelFolder">Model folder (the unzipped Teachable Machine download: model.json, metadata.json, weights.bin)</label>
+      <input type="file" id="modelFolder" webkitdirectory directory>
+      <div class="status" id="modelFiles"></div>
+      <button class="primary" id="startBtn" onclick="start()">Load model &amp; start camera</button>
+      <button class="secondary" onclick="testConnection()">Test robot connection</button>
+      <div class="status" id="status">Not started.</div>
+      <div class="status warn" id="classWarning"></div>
+    </div>
+
+    <!-- Camera -->
+    <div class="card">
+      <div id="webcam-container"></div>
+    </div>
+
+    <!-- Predictions + drive -->
+    <div class="card">
+      <div id="command" class="idle">–</div>
+      <div id="bars"></div>
+      <div class="hold">Hold: <span id="holdLabel">–</span>
+        <div class="track"><div class="fill" id="holdFill" style="width:0%"></div></div>
+      </div>
+      <button class="danger" id="stopBtn" onclick="toggleStop()">STOP</button>
+      <div class="status" id="robotStatus">Robot: not contacted yet</div>
+    </div>
+  </div>
+
+  <!-- Local copies of the libraries (same versions as Teachable Machine's export):
+       no internet needed -->
+  <script src="lib/tf.min.js"></script>
+  <script src="lib/teachablemachine-image.min.js"></script>
+
+  <script>
+    // ---- SETTINGS ------------------------------------------------------
+    // Class name in Teachable Machine  ->  route on the ESP32
+    const ROUTES = {
+      "Forward":  "/forward",
+      "Backward": "/reverse",
+      "Left":     "/left",
+      "Right":    "/right",
+      "Stop":     "/stop",
+      "Nothing":  "/stop"
+    };
+    const CONFIDENCE = 0.85;   // a guess only counts at or above this
+    const HOLD_MS = 2000;      // a MOVE must be held this long before the robot obeys
+    const STOP_MS = 300;       // stopping (Stop/Nothing/low confidence) only needs this long
+    const HEARTBEAT_MS = 300;  // resend current command (ESP32 failsafe is 1 s)
+    // ---------------------------------------------------------------------
+
+    let model, webcam;
+    let running = false, paused = false, inFlight = false;
+    let candidate = "Nothing", candidateSince = 0, currentCommand = "Nothing";
+    const isStop = c => (ROUTES[c] || "/stop") === "/stop";
+
+    // Remember the robot IP between sessions (ignore if storage is blocked).
+    // The model folder can't be remembered: browsers make you pick it each time.
+    const $ = id => document.getElementById(id);
+    try { $("espIp").value = localStorage.getItem("espIp") || ""; } catch (e) {}
+    function save() {
+      try { localStorage.setItem("espIp", $("espIp").value.trim()); } catch (e) {}
+    }
+    $("espIp").addEventListener("change", save);
+
+    // Find the three exported files inside the chosen folder
+    function findModelFiles() {
+      const files = Array.from($("modelFolder").files || []);
+      const pick = name => files.find(f => f.name.toLowerCase() === name);
+      return { json: pick("model.json"), meta: pick("metadata.json"), weights: pick("weights.bin") };
+    }
+    $("modelFolder").addEventListener("change", () => {
+      const f = findModelFiles();
+      const missing = Object.entries({ "model.json": f.json, "metadata.json": f.meta, "weights.bin": f.weights })
+        .filter(([, file]) => !file).map(([n]) => n);
+      $("modelFiles").textContent = missing.length
+        ? "Missing in this folder: " + missing.join(", ") + " – did you unzip the download?"
+        : "Model files found ✓";
+      $("modelFiles").className = "status " + (missing.length ? "bad" : "ok");
+    });
+
+    async function start() {
+      if (running) return;
+      const f = findModelFiles();
+      if (!f.json || !f.meta || !f.weights) {
+        setStatus("Choose the model folder first (it must contain model.json, metadata.json and weights.bin).", "bad");
+        return;
+      }
+      save();
+      $("startBtn").disabled = true;
+
+      try {
+        setStatus("Loading model…");
+        model = await tmImage.loadFromFiles(f.json, f.weights, f.meta);
+      } catch (e) {
+        setStatus("Could not load the model: " + e.message, "bad");
+        $("startBtn").disabled = false;
+        return;
+      }
+      checkClassNames(model.getClassLabels());
+
+      try {
+        setStatus("Starting camera…");
+        webcam = new tmImage.Webcam(320, 320, true); // width, height, mirror
+        await webcam.setup();
+        await webcam.play();
+      } catch (e) {
+        setStatus("Camera blocked or not found. Allow camera access and open the page via http://localhost.", "bad");
+        $("startBtn").disabled = false;
+        return;
+      }
+      $("webcam-container").innerHTML = "";
+      $("webcam-container").appendChild(webcam.canvas);
+
+      running = true;
+      setStatus("Running. Classes: " + model.getClassLabels().join(", "), "ok");
+      if (!$("espIp").value.trim()) setRobot("No robot IP entered – showing predictions only", "warn");
+      setInterval(() => { if (!paused) send(currentCommand); }, HEARTBEAT_MS);
+      requestAnimationFrame(loop);
+    }
+
+    function checkClassNames(labels) {
+      const unknown = labels.filter(l => !(l in ROUTES));
+      $("classWarning").textContent = unknown.length
+        ? "Warning: these classes have no robot command and will act as STOP: " + unknown.join(", ")
+        : "";
+    }
+
+    async function loop() {
+      if (!running) return;
+      webcam.update();
+      await predict();
+      requestAnimationFrame(loop);
+    }
+
+    async function predict() {
+      const prediction = await model.predict(webcam.canvas);
+      let best = prediction[0];
+      for (const p of prediction) if (p.probability > best.probability) best = p;
+
+      // Confidence bars
+      $("bars").innerHTML = prediction.map(p => {
+        const pct = (p.probability * 100).toFixed(0);
+        return `<div class="bar ${p === best ? "top" : ""}">${p.className} – ${pct}%
+                  <div class="track"><div class="fill" style="width:${pct}%"></div></div></div>`;
+      }).join("");
+
+      // Low confidence counts as "Nothing" (= stop)
+      const guess = best.probability >= CONFIDENCE ? best.className : "Nothing";
+
+      // GATE: the same guess must hold continuously before the robot obeys it.
+      // Moving needs HOLD_MS; stopping needs only STOP_MS (slow to start, quick to stop).
+      const now = performance.now();
+      if (guess !== candidate) { candidate = guess; candidateSince = now; }
+      const needed = isStop(candidate) ? STOP_MS : HOLD_MS;
+      const held = now - candidateSince;
+
+      if (held >= needed && candidate !== currentCommand) {
+        // Two stop-classes ("Stop", "Nothing") are the same action: no resend needed
+        const sameAction = isStop(candidate) && isStop(currentCommand);
+        currentCommand = candidate;
+        if (!paused && !sameAction) { inFlight = false; send(currentCommand); }
+      }
+
+      // Hold progress bar for the class that is waiting to take over
+      const waiting = candidate !== currentCommand && !(isStop(candidate) && isStop(currentCommand));
+      const pct = waiting ? Math.min(100, held / needed * 100) : 0;
+      $("holdFill").style.width = pct + "%";
+      $("holdLabel").textContent = waiting
+        ? `${candidate} ${(held / 1000).toFixed(1)} / ${(needed / 1000).toFixed(1)} s`
+        : "–";
+
+      $("command").textContent = paused ? "PAUSED" : currentCommand;
+      $("command").className = paused || isStop(currentCommand) ? "idle" : "";
+    }
+
+    function send(className) {
+      const route = ROUTES[className] || "/stop";
+      const ip = $("espIp").value.trim();
+      if (!ip || inFlight) return;
+      inFlight = true;
+      const ctrl = new AbortController();
+      setTimeout(() => ctrl.abort(), 1000);
+      // no-cors: the request still reaches the ESP32; we just can't read its reply
+      fetch(`http://${ip}${route}`, { mode: "no-cors", signal: ctrl.signal })
+        .then(() => { if (!paused) setRobot("Robot: connected – sending " + route, "ok"); })
+        .catch(() => setRobot("Robot: not reachable at " + ip, "bad"))
+        .finally(() => { inFlight = false; });
+    }
+
+    function testConnection() {
+      const ip = $("espIp").value.trim();
+      if (!ip) { setRobot("Enter the robot IP first.", "bad"); return; }
+      save();
+      setRobot("Testing…");
+      const ctrl = new AbortController();
+      setTimeout(() => ctrl.abort(), 2000);
+      fetch(`http://${ip}/stop`, { mode: "no-cors", signal: ctrl.signal })
+        .then(() => setRobot("Robot: reachable at " + ip, "ok"))
+        .catch(() => setRobot("Robot: not reachable at " + ip + " – same Wi-Fi? correct IP?", "bad"));
+    }
+
+    // STOP pauses all sending; press again (RESUME) to hand control back to the camera.
+    // On resume the robot waits for a fresh, held gesture – it never resumes the old one.
+    function toggleStop() {
+      paused = !paused;
+      inFlight = false;
+      if (paused) {
+        send("Stop");
+        setRobot("STOPPED – press RESUME to give control back to the camera", "bad");
+      } else {
+        currentCommand = "Nothing";
+        candidate = "Nothing";
+        candidateSince = performance.now();
+        setRobot("Resumed – hold a gesture to drive", "ok");
+      }
+      $("stopBtn").textContent = paused ? "RESUME" : "STOP";
+      $("stopBtn").classList.toggle("resume", paused);
+    }
+
+    // Space bar = STOP / RESUME (handy when your hands are busy gesturing)
+    document.addEventListener("keydown", e => {
+      // (a focused button already reacts to Space by itself, so skip those)
+      if (e.code === "Space" && !["INPUT", "BUTTON"].includes(e.target.tagName)) { e.preventDefault(); toggleStop(); }
+    });
+
+    function setStatus(t, cls = "") { $("status").textContent = t; $("status").className = "status " + cls; }
+    function setRobot(t, cls = "") { $("robotStatus").textContent = t; $("robotStatus").className = "status " + cls; }
+  </script>
+</body>
+</html>

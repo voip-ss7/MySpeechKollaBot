@@ -1,0 +1,4 @@
+Unzip your Teachable Machine download here:
+  model.json
+  metadata.json
+  weights.bin
